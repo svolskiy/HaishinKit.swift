@@ -220,6 +220,11 @@ public actor RTMPStream {
     private var dataTimestamps: [String: Date] = .init()
     private var audioTimestamp: RTMPTimestamp<AVAudioTime> = .init()
     private var videoTimestamp: RTMPTimestamp<CMTime> = .init()
+    /// SplitCam: the bytes of video that may still be sent (`allowVideo`); nil: all of it.
+    private var videoAllowance: Int?
+    private var videoAllowanceMost = 0
+    /// SplitCam: video is left out until the next key frame.
+    private var skipsVideo = false
     private var requestTimeout = RTMPConnection.defaultRequestTimeout
     private var expectedResponse: Code?
     package var bitRateStrategy: (any StreamBitRateStrategy)?
@@ -590,9 +595,9 @@ public actor RTMPStream {
         try await pause(!isPaused)
     }
 
-    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) {
+    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage, isFrame: Bool = false) {
         Task {
-            let length = await connection?.doOutput(type, chunkStreamId: chunkStreamId, message: message) ?? 0
+            let length = await connection?.doOutput(type, chunkStreamId: chunkStreamId, message: message, isFrame: isFrame) ?? 0
             info.byteCount += length
         }
     }
@@ -806,6 +811,43 @@ extension RTMPStream: _Stream {
         forwardToEncoder(videoSettings, oldValue: oldValue)
     }
 
+    /// SplitCam (16.12.2026): a platform that takes the video slower than it is made gets a part of it, whole from a key frame on, and
+    /// all the sound (SCSlowPlatform). `bytes` more of video may be sent, `most` at once; nil: all of it again, from the next key frame.
+    public func allowVideo(_ bytes: Int?, most: Int = 0) {
+        guard let bytes else {
+            videoAllowance = nil
+            return
+        }
+        if videoAllowance == nil { skipsVideo = true }
+        videoAllowanceMost = most
+        // None at all: what was saved up is gone too, its queue is long enough.
+        videoAllowance = bytes == 0 ? min(0, videoAllowance ?? 0) : min(most, (videoAllowance ?? 0) + bytes)
+    }
+
+    /// SplitCam: the video that still waits for the network is left out, the connection stays; on with the next key frame.
+    public func leaveOutWaitingVideo() {
+        skipsVideo = true
+        Task {
+            await connection?.leaveOutWaitingFrames()
+        }
+    }
+
+    /// SplitCam: whether this encoded frame is one of those that may go.
+    private func takesVideo(_ sampleBuffer: CMSampleBuffer, bytes: Int) -> Bool {
+        guard let allowance = videoAllowance else {
+            if skipsVideo, !sampleBuffer.isNotSync { skipsVideo = false }
+            return !skipsVideo
+        }
+        // The first picture of a connection always goes: the sound waits for it.
+        if skipsVideo, !sampleBuffer.isNotSync, videoFormat == nil || (0 < allowance && min(bytes, videoAllowanceMost) <= allowance) {
+            skipsVideo = false
+        }
+        guard !skipsVideo else { return false }
+        videoAllowance = allowance - bytes
+        if allowance < bytes { skipsVideo = true }
+        return true
+    }
+
     public func append(_ sampleBuffer: CMSampleBuffer) {
         switch sampleBuffer.formatDescription?.mediaType {
         case .video:
@@ -819,15 +861,21 @@ extension RTMPStream: _Stream {
                 if videoFormat == nil && sampleBuffer.isNotSync {
                     return
                 }
+                // SplitCam: a slow platform gets a part of the video (allowVideo); a frame left out here is never stamped, so the
+                // next one sent carries the time of those before it.
+                guard takesVideo(sampleBuffer, bytes: CMSampleBufferGetTotalSampleSize(sampleBuffer)) else { return }
                 do {
                     let decodeTimeStamp = sampleBuffer.decodeTimeStamp.isValid ? sampleBuffer.decodeTimeStamp : sampleBuffer.presentationTimeStamp
                     let timedelta = try videoTimestamp.update(decodeTimeStamp)
-                    frameCount += 1
+                    // SplitCam (12.12.2026): the count starts over once a second, with the connection's monitor — and stops
+                    // doing so when the connection closes, while the encoder may still feed this stream. 65 536 frames
+                    // later (36 min at 30 fps) the sum did not fit and the whole broadcast crashed.
+                    if frameCount < .max { frameCount += 1 }
                     videoFormat = sampleBuffer.formatDescription
                     guard let message = RTMPVideoMessage(streamId: id, timestamp: timedelta, sampleBuffer: sampleBuffer) else {
                         return
                     }
-                    doOutput(.one, chunkStreamId: .video, message: message)
+                    doOutput(.one, chunkStreamId: .video, message: message, isFrame: true)
                 } catch {
                     logger.warn(error)
                 }

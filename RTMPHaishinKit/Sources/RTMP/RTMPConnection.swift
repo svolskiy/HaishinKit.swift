@@ -431,15 +431,22 @@ public actor RTMPConnection: HaishinKit.NetworkConnection {
     }
 
     @discardableResult
-    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage) -> Int {
+    func doOutput(_ type: RTMPChunkType, chunkStreamId: RTMPChunkStreamId, message: some RTMPMessage, isFrame: Bool = false) -> Int {
         if logger.isEnabledFor(level: .trace) {
             logger.trace("<<", message)
         }
         let chunks = Array(outputBuffer.putMessage(type, chunkStreamId: chunkStreamId.rawValue, message: message))
         Task {
-            await socket?.send(chunks)
+            await socket?.send(chunks, isFrame: isFrame)
         }
         return message.payload.count
+    }
+
+    /// SplitCam: the frames that wait are left out (RTMPWaiting); in its turn after the messages given before.
+    func leaveOutWaitingFrames() {
+        Task {
+            await socket?.leaveOutWaitingFrames()
+        }
     }
 
     func addStream(_ stream: RTMPStream) {

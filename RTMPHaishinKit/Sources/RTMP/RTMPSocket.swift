@@ -17,7 +17,7 @@ final actor RTMPSocket {
     private var windowSizeC = RTMPSocket.defaultWindowSizeC
     private var securityLevel: StreamSocketSecurityLevel = .none
     private var totalBytesIn = 0
-    private var queueBytesOut = 0
+    private var waiting = RTMPWaiting()
     private var totalBytesOut = 0
     private var parameters: NWParameters = .tcp
     private var connection: NWConnection? {
@@ -27,7 +27,7 @@ final actor RTMPSocket {
             oldValue?.forceCancel()
         }
     }
-    private var outputs: AsyncStream<Data>.Continuation? {
+    private var outputs: AsyncStream<RTMPWaiting.Chunk>.Continuation? {
         didSet {
             oldValue?.finish()
         }
@@ -55,7 +55,7 @@ final actor RTMPSocket {
         }
         totalBytesIn = 0
         totalBytesOut = 0
-        queueBytesOut = 0
+        waiting = RTMPWaiting()
         do {
             let connection = NWConnection(to: NWEndpoint.hostPort(host: .init(name), port: .init(integerLiteral: NWEndpoint.Port.IntegerLiteralType(port))), using: parameters)
             self.connection = connection
@@ -84,31 +84,30 @@ final actor RTMPSocket {
     }
 
     func send(_ data: Data) {
-        guard connected else {
-            return
-        }
-        queueBytesOut += data.count
-        outputs?.yield(data)
+        send([data])
     }
 
     func send(_ iterator: AnyIterator<Data>) {
+        send(Array(iterator))
+    }
+
+    /// `isFrame`: one picture, which may be left out while it waits (`leaveOutWaitingFrames`).
+    func send(_ chunks: [Data], isFrame: Bool = false) {
         guard connected else {
             return
         }
-        for data in iterator {
-            queueBytesOut += data.count
-            outputs?.yield(data)
+        for chunk in waiting.put(chunks, isFrame: isFrame) {
+            outputs?.yield(chunk)
         }
     }
 
-    func send(_ chunks: [Data]) {
+    /// SplitCam: see RTMPWaiting.
+    func leaveOutWaitingFrames() {
         guard connected else {
             return
         }
-        for data in chunks {
-            queueBytesOut += data.count
-            outputs?.yield(data)
-        }
+        let gone = waiting.leaveOutFrames()
+        logger.warn("SplitCam: ", gone / 1024, " KB of video that waited are left out")
     }
 
     func recv() -> AsyncStream<Data> {
@@ -146,12 +145,16 @@ final actor RTMPSocket {
         case .ready:
             logger.info("Connection is ready.")
             connected = true
-            let (stream, continuation) = AsyncStream<Data>.makeStream()
+            let (stream, continuation) = AsyncStream<RTMPWaiting.Chunk>.makeStream()
             Task {
-                for await data in stream where connected {
+                for await chunk in stream where connected {
+                    // SplitCam: a video frame left out while it waited (RTMPWaiting) is not sent.
+                    guard let data = waiting.take(chunk) else {
+                        continue
+                    }
                     try await send(data)
                     totalBytesOut += data.count
-                    queueBytesOut -= data.count
+                    waiting.left(data.count)
                 }
             }
             self.outputs = continuation
@@ -226,6 +229,6 @@ extension RTMPSocket: NetworkTransportReporter {
     }
 
     func makeNetworkTransportReport() -> NetworkTransportReport {
-        return .init(queueBytesOut: queueBytesOut, totalBytesIn: totalBytesIn, totalBytesOut: totalBytesOut)
+        return .init(queueBytesOut: waiting.bytes, totalBytesIn: totalBytesIn, totalBytesOut: totalBytesOut)
     }
 }
